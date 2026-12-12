@@ -25,6 +25,19 @@ the SV2 spec, testnet4 first.
   (test_bridge_e2e.py)
 - SubmitSolution gate: local PoW check before submitblock, template prefix
   validation, loud logging on every solution
+- Extensions negotiation (0x0001): RequestExtensions is answered at once,
+  Success for the extensions below and Error when none of the requested
+  ones is supported; messages of other extensions are discarded
+- BCH large templates (0x4C54): a client that negotiates it gets every
+  template's transactions pushed in pages, as a delta against the last
+  list it received, so a template past 65,535 transactions or one 16 MiB
+  message still travels. Each client has its own sender, so a slow one
+  never holds up the others; a push that cannot keep up is given up and
+  the next one goes out in full. A standard client asking for such a
+  template gets RequestTransactionData.Error `template-too-large`.
+  Specification:
+  https://github.com/CyberAshven/BitcoinCash-p2poolv2/blob/main/docs/architecture/sv2-large-templates-extension.md
+  (test_large_templates.py)
 
 ## Run it
 
@@ -36,8 +49,12 @@ ZMQ hashblock is the planned upgrade.
 
 ## Design constraints that are on purpose
 
-- CTOR means every template refresh is a complete NewTemplate. There is no
-  incremental update on BCH and there never will be here.
+- CTOR means every template refresh is a complete NewTemplate. The 0x4C54
+  delta only saves sending transactions the client already has; the client
+  sorts the kept and added ones by txid to rebuild the CTOR order.
+- The other Bitcoin Cash extensions (0x0002 worker tracking, 0x5052 payout
+  outputs, 0x4D4D merge-mining disclosure) live on Mining and Job
+  Declaration connections, which a Template Provider does not serve.
 - Job Declaration is disabled. JD logic that does not know CTOR would
   declare invalid blocks. Solo miners choose the whole template anyway.
 - The pool adds payout outputs, not this bridge. That is what the spec says

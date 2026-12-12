@@ -14,6 +14,10 @@ Design notes:
   - Template cache keyed by template_id, retained TEMPLATE_TTL seconds.
   - SubmitSolution: reconstruct via bch_tp_core, local PoW gate, submitblock.
   - v1 scope: one downstream connection class, plaintext framing, no JD.
+  - Extension 0x4C54 (BCH large templates): a client that negotiates it gets
+    every template's transactions pushed in pages, as a delta against the
+    last list it received, through its own sender task so a slow client
+    never holds up the others.
 """
 import asyncio, base64, json, os, struct, time, urllib.request
 
@@ -23,6 +27,9 @@ import sv2_framing as sv2
 TEMPLATE_TTL = 120
 REFRESH_SECS = 30
 POLL_SECS = 2
+
+# extensions this provider grants through RequestExtensions (0x0001)
+SUPPORTED_EXTENSIONS = (sv2.EXT_LARGE_TEMPLATES,)
 
 def target_le32_from_nbits(nbits: int) -> bytes:
     return core.target_from_nbits(nbits).to_bytes(32, "little")
@@ -55,6 +62,58 @@ class RealNode:
     async def submit_block(self, hexblock):
         return await self.rpc("submitblock", [hexblock])
 
+# ----------------------------------------------------------------- clients --
+class Client:
+    """One Template Distribution connection. A client that negotiated 0x4C54
+    is served by its own sender task: pushes are latest-wins (a push still
+    running when the next template is ready is given up, and the next one
+    goes out in full), and its RequestTransactionData answers queue behind
+    whatever it is sending, so pages of two templates never interleave."""
+    def __init__(self, writer):
+        self.writer = writer
+        self.large_templates = False
+        self.base = None            # (template_id, [ctor id]) last full list pushed
+        self.pending = None         # (template, NewTemplate, SetNewPrevHash|None)
+        self.requests = []          # template ids asked for by RequestTransactionData
+        self.wake = asyncio.Event()
+        self.task = None
+    def offer(self, item):
+        self.pending = item; self.wake.set()
+    def ask(self, template_id):
+        self.requests.append(template_id); self.wake.set()
+
+def ctor_ids(t):
+    """CTOR sort keys of a template's transactions: the txid in display byte
+    order, the order a 0x4C54 client sorts a delta into."""
+    return [txid_le[::-1] for txid_le in t["_txids_le"]]
+
+def full_push_frames(tid, txs):
+    pages = sv2.tx_pages(txs)
+    out = [sv2.build_lt_transactions(tid, page) for page in pages[:-1]]
+    out.append(sv2.build_request_tx_data_success(tid, b"", pages[-1]))
+    return out
+
+def push_frames(t, base):
+    """Frames that carry template t's transactions to a 0x4C54 client whose
+    last pushed list is base, and the form used. A delta is a Kept bitmap
+    against the base, then the added transactions; it is sent only when the
+    kept ones and the added ones, sorted by CTOR key, give the template's
+    order. Otherwise, and when there is no base, the push is full."""
+    tid = t["template_id"]
+    ids = ctor_ids(t)
+    txs = [bytes.fromhex(h) for h in t["_tx_hex"]]
+    if base is not None:
+        base_tid, base_ids = base
+        base_set, new_set = set(base_ids), set(ids)
+        kept = [i for i in base_ids if i in new_set]
+        added = [(i, tx) for i, tx in zip(ids, txs) if i not in base_set]
+        if sorted(kept + [i for i, _ in added]) == ids:
+            frames = [sv2.build_lt_kept(tid, base_tid,
+                                        sv2.kept_bitmap(base_ids, ids))]
+            frames += full_push_frames(tid, [tx for _, tx in added])
+            return frames, "delta"
+    return full_push_frames(tid, txs), "full"
+
 # ------------------------------------------------------------------ bridge --
 class Bridge:
     def __init__(self, node, log=print):
@@ -62,7 +121,8 @@ class Bridge:
         self.log = log
         self.templates = {}          # template_id -> (created, mapped, gbt)
         self.next_id = int(time.time())
-        self.clients = set()
+        self.clients = set()        # writers of every connected client
+        self.lt_clients = {}        # writer -> Client, 0x4C54 only
         self.last_prev = None
 
     def map_template(self, gbt, future=False):
@@ -90,6 +150,10 @@ class Bridge:
             t["nbits"], target_le32_from_nbits(t["nbits"]))
         dead = []
         for wtr in self.clients:
+            lt = self.lt_clients.get(wtr)
+            if lt is not None:
+                lt.offer((t, nt, pv if with_prevhash else None))
+                continue
             try:
                 wtr.write(nt)
                 if with_prevhash:
@@ -129,6 +193,51 @@ class Bridge:
             self.log(f"[bridge] !! submitblock returned: {res}")
         return res
 
+    async def lt_sender(self, c):
+        """Sends everything a 0x4C54 client gets after negotiation: answers
+        to its RequestTransactionData first, then the latest template with
+        its push. A push is given up between frames when a newer template
+        is waiting, and the base is dropped so the next push is full."""
+        w = c.writer
+        while True:
+            await c.wake.wait(); c.wake.clear()
+            while c.requests:
+                tid = c.requests.pop(0)
+                entry = self.templates.get(tid)
+                if entry is None:
+                    w.write(sv2.build_request_tx_data_error(
+                        tid, "template-id-not-found"))
+                else:
+                    _, t, _g = entry
+                    txs = [bytes.fromhex(h) for h in t["_tx_hex"]]
+                    for f in full_push_frames(tid, txs):
+                        w.write(f); await w.drain()
+                await w.drain()
+            item, c.pending = c.pending, None
+            if item is None:
+                continue
+            t, nt, pv = item
+            w.write(nt)
+            if pv is not None:
+                w.write(pv)
+            await w.drain()
+            frames, form = push_frames(t, c.base)
+            sent = 0
+            for f in frames:
+                if c.pending is not None:
+                    break
+                w.write(f); await w.drain(); sent += 1
+            if sent == len(frames):
+                c.base = (t["template_id"], ctor_ids(t))
+                self.log(f"[bridge] template {t['template_id']} transactions "
+                         f"pushed ({form}, {len(frames)} frame(s))")
+            else:
+                c.base = None
+                self.log(f"[bridge] push of template {t['template_id']} given "
+                         f"up after {sent} of {len(frames)} frame(s); next is full")
+            if c.requests:
+                c.wake.set()
+
     async def handle_client(self, reader, writer):
         peer = writer.get_extra_info("peername")
         self.log(f"[bridge] pool connected from {peer}")
@@ -152,15 +261,28 @@ class Bridge:
                 ext_type = ext & ~sv2.CHANNEL_MSG_BIT
                 if (ext_type == sv2.EXT_NEGOTIATION
                         and mtype == sv2.MSG_REQUEST_EXTENSIONS):
-                    # SPEC (extension 0x0001): this provider implements no
-                    # extensions, so it says so at once; a client then goes
-                    # on without waiting out its timeout.
+                    # SPEC (extension 0x0001): Success lists the requested
+                    # extensions this provider supports; Error when it
+                    # supports none of them.
                     req = sv2.parse_request_extensions(payload)
-                    self.log(f"[bridge] extensions requested "
-                             f"{req['requested_extensions']}: none supported")
-                    writer.write(sv2.build_request_extensions_error(
-                        req["request_id"], req["requested_extensions"]))
+                    asked = req["requested_extensions"]
+                    granted = [e for e in asked if e in SUPPORTED_EXTENSIONS]
+                    if granted:
+                        writer.write(sv2.build_request_extensions_success(
+                            req["request_id"], granted))
+                    else:
+                        writer.write(sv2.build_request_extensions_error(
+                            req["request_id"], asked))
                     await writer.drain()
+                    self.log(f"[bridge] extensions requested "
+                             f"{[hex(e) for e in asked]}: granted "
+                             f"{[hex(e) for e in granted]}")
+                    if (sv2.EXT_LARGE_TEMPLATES in granted
+                            and writer not in self.lt_clients):
+                        c = Client(writer)
+                        c.large_templates = True
+                        c.task = asyncio.create_task(self.lt_sender(c))
+                        self.lt_clients[writer] = c
                     continue
                 if ext_type != 0:
                     # SPEC 3.4: messages of an unknown extension are discarded,
@@ -174,16 +296,26 @@ class Bridge:
                     await self.push_template("constraints")
                 elif mtype == sv2.MSG_REQUEST_TX_DATA:
                     tid = sv2.parse_request_tx_data(payload)["template_id"]
+                    lt = self.lt_clients.get(writer)
+                    if lt is not None:
+                        # 0x4C54: answered as pages and the core Success by
+                        # the sender, without changing the base
+                        lt.ask(tid)
+                        continue
                     entry = self.templates.get(tid)
                     if entry is None:
-                        writer.write(sv2.frame(sv2.MSG_REQUEST_TX_DATA_ERROR,
-                            bytes(sv2.Writer().u64(tid)
-                                  .str0_255("template-id-not-found").b)))
+                        writer.write(sv2.build_request_tx_data_error(
+                            tid, "template-id-not-found"))
                     else:
                         _, t, _g = entry
                         txs = [bytes.fromhex(h) for h in t["_tx_hex"]]
-                        writer.write(sv2.build_request_tx_data_success(
-                            tid, b"", txs))
+                        if sv2.fits_one_success(txs):
+                            writer.write(sv2.build_request_tx_data_success(
+                                tid, b"", txs))
+                        else:
+                            # without 0x4C54 one Success cannot carry it
+                            writer.write(sv2.build_request_tx_data_error(
+                                tid, "template-too-large"))
                     await writer.drain()
                 elif mtype == sv2.MSG_SUBMIT_SOLUTION:
                     await self.handle_submit_solution(
@@ -194,6 +326,9 @@ class Bridge:
             pass
         finally:
             self.clients.discard(writer)
+            lt = self.lt_clients.pop(writer, None)
+            if lt is not None and lt.task is not None:
+                lt.task.cancel()
             self.log(f"[bridge] pool disconnected {peer}")
             try: writer.close()
             except Exception: pass

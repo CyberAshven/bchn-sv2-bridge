@@ -71,15 +71,16 @@ async def mock_pool(port, results):
     assert mtype == sv2.MSG_SETUP_CONNECTION_SUCCESS, hex(mtype)
     assert sv2.parse_setup_success(p)["used_version"] == 2
     results.append("handshake")
-    # 2. extension negotiation: the bridge implements none, and says so at
-    #    once instead of leaving the client to time out
-    writer.write(sv2.build_request_extensions(7, [0x4C54, 0x0002]))
+    # 2. extension negotiation: none of these is one the bridge implements,
+    #    and it says so at once instead of leaving the client to time out
+    #    (0x4C54 is granted; test_large_templates.py covers that client)
+    writer.write(sv2.build_request_extensions(7, [0x0002, 0x5052]))
     await writer.drain()
     ext, mtype, p = await asyncio.wait_for(read_frame_ext(reader), timeout=2)
     assert (ext, mtype) == (sv2.EXT_NEGOTIATION,
                             sv2.MSG_REQUEST_EXTENSIONS_ERROR), (hex(ext), hex(mtype))
     err = sv2.parse_request_extensions_error(p)
-    assert err == {"request_id": 7, "unsupported_extensions": [0x4C54, 0x0002],
+    assert err == {"request_id": 7, "unsupported_extensions": [0x0002, 0x5052],
                    "required_extensions": []}, err
     results.append("extensions-refused")
     # 3. a message of an unknown extension is discarded, even when its

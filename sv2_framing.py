@@ -35,6 +35,17 @@ MSG_REQUEST_EXTENSIONS_SUCCESS = 0x01
 MSG_REQUEST_EXTENSIONS_ERROR   = 0x02
 CHANNEL_MSG_BIT                = 0x8000   # top bit of extension_type
 
+# --- BCH large templates (extension 0x4C54), Template Distribution side ---
+EXT_LARGE_TEMPLATES            = 0x4C54
+MSG_LT_TRANSACTIONS            = 0x03   # RequestTransactionData.Transactions
+MSG_LT_KEPT                    = 0x04   # RequestTransactionData.Kept
+MAX_FRAME_PAYLOAD              = 0xffffff
+MAX_SEQ0_64K                   = 0xffff
+# the core RequestTransactionData.Success: template_id U64 | excess_data
+# B0_64K (empty) | the SEQ0_64K count; a 0x03 page has two bytes less, so
+# every page is cut to fit the Success and any of them may close a push
+TX_PAGE_OVERHEAD               = 8 + 2 + 2
+
 PROTOCOL_TEMPLATE_DISTRIBUTION = 2
 SV2_VERSION = 2
 
@@ -218,3 +229,67 @@ def parse_request_extensions_error(p):
     r = Reader(p)
     return {"request_id": r.u16(), "unsupported_extensions": r.seq0_64k_u16(),
             "required_extensions": r.seq0_64k_u16()}
+
+def build_request_extensions_success(request_id, supported):
+    w = Writer().u16(request_id).seq0_64k_u16(list(supported))
+    return frame(MSG_REQUEST_EXTENSIONS_SUCCESS, bytes(w.b), EXT_NEGOTIATION)
+
+def parse_request_extensions_success(p):
+    r = Reader(p)
+    return {"request_id": r.u16(), "supported_extensions": r.seq0_64k_u16()}
+
+# --- extension 0x4C54 ---
+def tx_pages(txs, overhead=TX_PAGE_OVERHEAD):
+    """Cut txs into pages of at most 65,535 transactions whose message fits
+    one U24 frame. Always returns at least one page (possibly empty), so the
+    last one can travel as the core Success."""
+    pages, cur, size = [], [], overhead
+    for tx in txs:
+        need = 3 + len(tx)
+        if overhead + need > MAX_FRAME_PAYLOAD:
+            raise ValueError("transaction too large for one frame")
+        if cur and (len(cur) == MAX_SEQ0_64K or size + need > MAX_FRAME_PAYLOAD):
+            pages.append(cur); cur, size = [], overhead
+        cur.append(tx); size += need
+    pages.append(cur)
+    return pages
+
+def build_lt_transactions(template_id, txs):
+    w = Writer().u64(template_id).seq0_64k_b016m(txs)
+    return frame(MSG_LT_TRANSACTIONS, bytes(w.b), EXT_LARGE_TEMPLATES)
+
+def parse_lt_transactions(p):
+    r = Reader(p)
+    out = {"template_id": r.u64(), "transaction_list": r.seq0_64k_b016m()}
+    if r.remaining(): raise ValueError("trailing bytes")
+    return out
+
+def kept_bitmap(base_ids, new_ids):
+    """Bit i (least significant first) is 1 when the base's i-th transaction
+    is also in the new template. Exactly ceil(len(base_ids) / 8) bytes."""
+    keep = set(new_ids)
+    bm = bytearray((len(base_ids) + 7) // 8)
+    for i, txid in enumerate(base_ids):
+        if txid in keep:
+            bm[i // 8] |= 1 << (i % 8)
+    return bytes(bm)
+
+def build_lt_kept(template_id, base_template_id, bitmap):
+    w = Writer().u64(template_id).u64(base_template_id).b0_16m(bitmap)
+    return frame(MSG_LT_KEPT, bytes(w.b), EXT_LARGE_TEMPLATES)
+
+def parse_lt_kept(p):
+    r = Reader(p)
+    out = {"template_id": r.u64(), "base_template_id": r.u64(),
+           "kept": r.b0_16m()}
+    if r.remaining(): raise ValueError("trailing bytes")
+    return out
+
+def build_request_tx_data_error(template_id, code):
+    w = Writer().u64(template_id).str0_255(code)
+    return frame(MSG_REQUEST_TX_DATA_ERROR, bytes(w.b))
+
+def fits_one_success(txs):
+    """True when the core RequestTransactionData.Success can carry txs."""
+    return (len(txs) <= MAX_SEQ0_64K and
+            TX_PAGE_OVERHEAD + sum(3 + len(t) for t in txs) <= MAX_FRAME_PAYLOAD)
